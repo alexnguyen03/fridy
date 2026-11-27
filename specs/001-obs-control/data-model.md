@@ -1,0 +1,144 @@
+# Data Model: OBS Control for v1
+
+Source: Key Entities in `spec.md`, extended with technical entities needed to implement the
+Extension API (Constitution Principle II) and command ack/state sync (Principle I, III).
+Entities originating directly from the spec are tagged `(spec)`; infrastructure entities added
+for the extension architecture are tagged `(infra)`.
+
+## Scene (spec)
+
+An OBS scene.
+
+| Field | Type | Notes |
+|---|---|---|
+| `name` | string | Unique identifier within one OBS session's scope (OBS-assigned, no custom ID generated) |
+| `source_names` | string[] | Names of the Sources belonging to this scene, in display order |
+| `is_active` | bool | Whether this scene is currently the "program scene" (live) |
+
+**Validation**: `name` is non-empty. Exactly one Scene has `is_active = true` at any given time.
+
+**State transitions**: `is_active` flips `true`/`false` on receiving a
+`CurrentProgramSceneChanged` event from OBS, or after a `SwitchScene` action is ack'd as
+successful.
+
+## Source (spec)
+
+An element within a scene (camera, image, text, browser source, etc.).
+
+| Field | Type | Notes |
+|---|---|---|
+| `name` | string | OBS-assigned name |
+| `scene_name` | string | The scene containing this source (a source can appear in multiple scenes → multiple records) |
+| `is_visible` | bool | Current visibility state within that scene |
+| `has_audio` | bool | Whether this source is an Audio Source (see below) |
+
+**Validation**: `scene_name` must match a known Scene.
+
+## AudioSource (spec)
+
+An extension of Source when `has_audio = true`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `source_name` | string | References `Source.name` |
+| `volume_db` or `volume_percent` | float | Current volume level; use the unit obs-websocket returns (dB) to avoid round-trip conversion drift |
+| `is_muted` | bool | Current mute state |
+
+**State transitions**: updated on receiving `InputMuteStateChanged` / `InputVolumeChanged`
+events, or after a `SetMute`/`SetVolume` action is ack'd as successful.
+
+## StreamSession (spec)
+
+| Field | Type | Notes |
+|---|---|---|
+| `is_streaming` | bool | |
+| `is_recording` | bool | Independent of `is_streaming` |
+| `stream_started_at` | timestamp? | Null when not streaming |
+| `record_started_at` | timestamp? | Null when not recording |
+
+**Scope constraint (Clarifications)**: each host holds exactly one `StreamSession`,
+corresponding to the one connected OBS session — there is no list of multiple sessions to
+switch between in v1.
+
+## ReplayBufferState (spec)
+
+| Field | Type | Notes |
+|---|---|---|
+| `is_enabled` | bool | Configured within OBS; Fridy cannot enable/disable it in v1 |
+| `last_saved_at` | timestamp? | Updated after each successful `SaveReplayBuffer` |
+
+## ExtensionManifest (infra — Principle II)
+
+The static declaration of the built-in OBS extension (and the same schema used by every
+future extension).
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | e.g. `"fridy.obs"` |
+| `display_name` | string | |
+| `permissions` | string[] | e.g. `["obs.control", "network.outbound.local"]` — no `platform.token` needed since this extension doesn't touch Twitch/YouTube |
+| `actions` | ActionSpec[] | List of actions this extension exposes to the Host (see Action Contract in `contracts/`) |
+| `events` | string[] | Names of state-change events this extension can emit (`scene_changed`, `mute_changed`, …) |
+
+**Validation**: `permissions` must be a subset of the Host-supported whitelist; the Host shows
+this list to the user for approval at install time, including for built-in extensions, per
+Principle II — there is no "trusted by default" exception.
+
+## ExtensionInstance (infra)
+
+The runtime state of a running extension (v1 has exactly one: OBS).
+
+| Field | Type | Notes |
+|---|---|---|
+| `manifest_id` | string | References `ExtensionManifest.id` |
+| `process_status` | enum(`starting`,`running`,`crashed`,`restarting`,`stopped`) | |
+| `obs_connection_status` | enum(`disconnected`,`connecting`,`connected`) | **Kept separate** from `process_status` and from the phone↔host connection state (FR-011) |
+| `last_heartbeat_at` | timestamp | Used to detect "hang" (see research.md §3) |
+| `restart_count_window` | int | Tracks recent restart count within a time window, to prevent an infinite restart loop |
+
+## ControllerConnection (infra)
+
+A phone/tablet connected over the phone↔host channel.
+
+| Field | Type | Notes |
+|---|---|---|
+| `connection_id` | string (uuid) | |
+| `connected_at` | timestamp | |
+| `last_seen_at` | timestamp | |
+
+**Scope note**: establishing this connection (pairing, Wi-Fi/USB failover, command queueing for
+a lost phone↔host connection) belongs to the "Connectivity & Reliability" feature — here it's
+used only to know "who to broadcast state to" and "which controller sent this command" (for
+routing the ack).
+
+## ControlCommand (infra)
+
+An OBS control command sent from a `ControllerConnection`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `command_id` | string (uuid) | Generated by the phone, used to match the ack |
+| `origin_connection_id` | string | References `ControllerConnection.connection_id` |
+| `action` | enum | `switch_scene`, `set_source_visibility`, `set_mute`, `set_volume`, `start_stream`, `stop_stream`, `start_record`, `stop_record`, `save_replay_buffer` |
+| `target` | string? | The relevant scene/source name (null for an action that needs none, like `start_stream`) |
+| `value` | JSON? | Action parameters (e.g., volume level, visibility bool) |
+| `issued_at` | timestamp | |
+| `expires_at` | timestamp | `issued_at` + queue TTL (see research.md §4), only applies when the command must queue due to a lost OBS connection |
+
+## CommandAck (infra)
+
+| Field | Type | Notes |
+|---|---|---|
+| `command_id` | string | Matches `ControlCommand.command_id` |
+| `result` | enum(`success`,`failure`,`expired`) | |
+| `error_message` | string? | When `result = failure`, e.g. "replay buffer is not enabled in OBS" (FR-009) |
+| `completed_at` | timestamp | |
+
+## Relationship Diagram (summary)
+
+```text
+ControllerConnection 1---* ControlCommand 1---1 CommandAck
+ExtensionManifest 1---1 ExtensionInstance 1---1 StreamSession
+ExtensionInstance 1---* Scene 1---* Source (0..1)---1 AudioSource
+ExtensionInstance 1---1 ReplayBufferState
+```
